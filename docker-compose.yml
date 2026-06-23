@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: voice-app-db
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: factory_user
+      POSTGRES_PASSWORD: factory_password
+      POSTGRES_DB: factory_production_db
+      TZ: Asia/Tokyo
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/V1__create_tables.sql:/docker-entrypoint-initdb.d/10_init.sql:r
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factory_user -d factory_production_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+
+  ollama:
+    image: ollama/ollama:latest
+    environment:
+      TZ: Asia/Tokyo
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    entrypoint: [ "/bin/sh", "-c", "ollama serve & sleep 5 && ollama pull gemma2:2b && while ! ollama list | grep -q gemma2; do sleep 2; done && tail -f /dev/null" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "ollama list | grep -q gemma2 && ollama ps | grep -q gemma2 || ollama list | grep -q gemma2" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - app-network
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: voice-app-backend
+    ports:
+      - "8080:8080"
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=factory_production_db
+      - DB_USER=factory_user
+      - DB_PASSWORD=factory_password
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - TZ=Asia/Tokyo
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: voice-app-frontend
+    environment:
+      TZ: Asia/Tokyo
+      BACKEND_HOST: backend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  pgdata:
+  ollama_data:
+

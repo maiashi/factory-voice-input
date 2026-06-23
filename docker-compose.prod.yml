@@ -1,0 +1,28 @@
+# Production configuration
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: voice-app-frontend
+    environment:
+      TZ: Asia/Tokyo
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+  backend:
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=factory_production_db
+      - DB_USER=factory_user
+      - DB_PASSWORD=factory_password
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - TZ=Asia/Tokyo
+      - CORS_ORIGINS=http://localhost,http://localhost:80

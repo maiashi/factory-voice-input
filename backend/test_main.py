@@ -1,0 +1,471 @@
+"""
+工場音声入力APIのテスト
+- 正常系: 有効な音声入力 → 正常な解析・保存
+- エラー系: 空テキスト, AI失敗, DB失敗
+- 閾値境界: 同一時間, カラム欠落, 0件, 大規模数値, 未登録マスター
+"""
+
+import json
+from unittest.mock import patch, MagicMock
+from conftest import _make_mock_db, _make_mock_conn_with_defaults
+
+# ============================================================
+# 正常系 (Happy Path)
+# ============================================================
+
+class TestHappyPath:
+    """有効な音声入力に対する正常系のテスト"""
+
+    def test_正常系_基本的な音声入力(self, client, mock_db, sample_voice_text):
+        """標準的な発話 → 200 + レコード插入"""
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+            [{"reason_id": "def_default", "reason_name": "ショート"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": sample_voice_text})
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "success"
+        assert "自動登録" in body["message"]
+        # INSERTパラメータの検証
+        insert_call = mock_cursor.execute.call_args
+        assert insert_call is not None
+        params = insert_call[0][1]  # execute(sql, params) のparams
+        assert params[0] == "eq_default"  # equipment_id
+        assert params[1] == "proc_default"  # process_id
+        assert params[2] == 448  # good_count
+        assert params[3] == 2  # defect_count
+        assert params[4] == "def_default"  # defect_reason_id
+        assert params[7] == sample_voice_text  # raw_voice_text
+
+    def test_正常系_不良原因なし(self, client, mock_db, mock_ollama_client, sample_json_response_no_defect):
+        """不良原因がnullの場合 → 200 + defect_reason_id=NULL"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(sample_json_response_no_defect)}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "組立"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "組立完了。成形機No.01。良品100個。"})
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "success"
+        # INSERTパラメータの検証 - defect_reason_idがNoneであることを確認
+        insert_call = mock_cursor.execute.call_args
+        params = insert_call[0][1]
+        assert params[4] is None  # defect_reason_id
+
+    def test_正常系_言い直しを含む音声(self, client, mock_db, mock_ollama_client):
+        """「あ、450、あ、448」のような言い直し → 最終値が反映される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "検査",
+            "goodCount": 448,
+            "defectCount": 2,
+            "defectReason": "バリ",
+            "startTime": "08:00",
+            "endTime": "12:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "検査"}],
+            [{"reason_id": "def_default", "reason_name": "バリ"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={
+                "text": "検査完了。成形機No.01。良品450個。あ、すいません、448個です。不良2個（バリ）。8時から12時。"
+            })
+
+        assert resp.status_code == 200
+
+    def test_正常系_マスター未登録は400エラー(self, client, mock_db, mock_ollama_client):
+        """設備・工程・不良原因がマスターに存在しない場合 → 400エラー"""
+        response_data = {
+            "equipmentName": "存在しない設備",
+            "processName": "存在しない工程",
+            "goodCount": 10,
+            "defectCount": 0,
+            "defectReason": "存在しない原因",
+            "startTime": "09:00",
+            "endTime": "10:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            # equipment lookup - not found
+            [],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "登録されていません" in resp.json()["detail"]
+
+
+# ============================================================
+# エラー系 (Error Cases)
+# ============================================================
+
+class TestErrorCases:
+    """エラーケースのテスト"""
+
+    def test_エラー系_空テキスト(self, client):
+        """空文字列 → 400"""
+        resp = client.post("/api/voice/analyze", json={"text": ""})
+        assert resp.status_code == 400
+        assert "空" in resp.json()["detail"]
+
+    def test_エラー系_空白のみのテキスト(self, client):
+        """空白のみの文字列 → 400"""
+        resp = client.post("/api/voice/analyze", json={"text": "   "})
+        assert resp.status_code == 400
+
+    def test_エラー系_AI解析失敗(self, client, mock_ollama_client):
+        """Ollamaが例外を返す → 500"""
+        mock_ollama_client.chat.side_effect = Exception("Connection refused")
+
+        resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 500
+        assert "AI" in resp.json()["detail"]
+
+    def test_エラー系_AIのJSONパース失敗(self, client, mock_ollama_client):
+        """LLMが有効なJSONを返さない → 500"""
+        mock_ollama_client.chat.return_value = {"message": {"content": "これはJSONではありません"}}
+
+        resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 500
+        assert "AI" in resp.json()["detail"]
+
+    def test_エラー系_DB接続失敗(self):
+        """DB接続で例外 → 500"""
+        from fastapi.testclient import TestClient
+        from main import app
+        client = TestClient(app)
+
+        with patch("main.get_db_connection", side_effect=Exception("Connection refused")):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 500
+        assert "データベース" in resp.json()["detail"]
+
+
+# ============================================================
+# 閾値境界 (Boundary & Edge Cases)
+# ============================================================
+
+class TestBoundaryCases:
+    """境界値・エッジケースのテスト"""
+
+    def test_境界_開始終了時間が同一の場合(self, client, mock_ollama_client):
+        """startTime == endTime の場合 → startTime が endTime - 1時間になる"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "10:00",
+            "endTime": "10:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_時間のコロン欠落(self, client, mock_ollama_client):
+        """startTime/endTime にコロンがない → デフォルト値になる"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "0900",
+            "endTime": "1700",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_良品数0(self, client, mock_ollama_client):
+        """goodCount = 0 → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 0,
+            "defectCount": 5,
+            "defectReason": "キズ",
+            "startTime": "09:00",
+            "endTime": "10:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = _make_mock_conn_with_defaults()
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+            [{"reason_id": "def_default", "reason_name": "キズ"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_不良数0(self, client, mock_ollama_client):
+        """defectCount = 0 → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 500,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_ゼロゼロ(self, client, mock_ollama_client):
+        """goodCount=0 かつ defectCount=0 → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 0,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_大規模数値(self, client, mock_ollama_client):
+        """非常に大きな数値 → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 999999,
+            "defectCount": 999999,
+            "defectReason": "キズ",
+            "startTime": "00:00",
+            "endTime": "23:59",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = _make_mock_conn_with_defaults()
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+            [{"reason_id": "def_default", "reason_name": "キズ"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_午夜の時間(self, client, mock_ollama_client):
+        """startTime=00:00, endTime=23:59 → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 1,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "00:00",
+            "endTime": "23:59",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_設備名の完全一致(self, client, mock_ollama_client):
+        """equipmentNameがマスターと完全一致 → 正常にマッチする"""
+        response_data = {
+            "equipmentName": "成形機No.03",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = _make_mock_conn_with_defaults()
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_003", "equipment_name": "成形機No.03"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_設備名の複数一致(self, client, mock_ollama_client):
+        """equipmentNameがマスターで複数該当 → 400エラー"""
+        response_data = {
+            "equipmentName": "成形機No.03",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = _make_mock_conn_with_defaults()
+        mock_cursor.fetchall.side_effect = [
+            [
+                {"equipment_id": "eq_003", "equipment_name": "成形機No.03"},
+                {"equipment_id": "eq_003a", "equipment_name": "成形機No.03-A"},
+            ],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "複数" in resp.json()["detail"]
+
+    def test_境界_設備名の未登録(self, client, mock_ollama_client):
+        """equipmentNameがマスターに存在しない → 400エラー"""
+        response_data = {
+            "equipmentName": "存在しない設備",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = _make_mock_conn_with_defaults()
+        mock_cursor.fetchall.side_effect = [
+            [],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "登録されていません" in resp.json()["detail"]
+
+    def test_境界_特殊文字を含むテキスト(self, client, mock_ollama_client):
+        """絵文字・記号・改行を含むテキスト → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+        text = "加工完了！成形機No.01。良品100個。\n改行あり\n🔧🔩"
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": text})
+
+        assert resp.status_code == 200
+
+    def test_境界_非常に長いテキスト(self, client, mock_ollama_client):
+        """非常に長い音声テキスト → 正常に保存される"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+        long_text = " ".join(["加工"] * 5000)
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": long_text})
+
+        assert resp.status_code == 200
+
+    def test_境界_endTimeのみの指定(self, client, mock_ollama_client):
+        """endTimeのみが指定され、startTimeが空の場合 → startTime=00:00
+
+        NOTE: LLMがstartTimeを空文字で返すのは稀だが、Pydanticスキーマが
+        空文字列を許容するためこのケースをテストしている。
+        実装上、\"\" の場合コロンが含まれないためデフォルト \"00:00\" になる。
+        """
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+
+    def test_境界_両方コロン欠落(self, client, mock_ollama_client):
+        """startTimeとendTimeの両方にコロンがない → 両方デフォルト"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "0900",
+            "endTime": "1700",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, _ = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200

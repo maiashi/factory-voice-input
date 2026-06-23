@@ -1,0 +1,336 @@
+from fastapi import FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from datetime import datetime, time, timedelta, timezone
+from contextlib import contextmanager
+from typing import Optional
+import os
+import logging
+import psycopg2
+from psycopg2.extras import DictCursor
+from psycopg2 import pool
+import ollama
+import zoneinfo
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ============================================================
+# 環境変数
+# ============================================================
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = int(os.getenv("DB_PORT", "5432"))
+DB_NAME = os.getenv("DB_NAME", "factory_production_db")
+DB_USER = os.getenv("DB_USER", "factory_user")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "factory_password")
+
+CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma2:2b")
+DB_TZ = os.getenv("DB_TZ", "Asia/Tokyo")
+
+# ============================================================
+# マスタデータ一覧（LLMプロンプト用）
+# 設備・工程・不良原因の正規名称を列挙。LLMはこれらから選択させる。
+# マスタ追加時はここも更新すること。
+# ============================================================
+EQUIPMENT_NAMES = [
+    "成形機No.01",
+    "成形機No.02",
+    "成形機No.03",
+    "成形機No.03-A",
+    "成形機No.04",
+    "組立機A",
+    "組立機B",
+    "検査装置1",
+    "検査装置2",
+    "包装機1",
+    "包装機2",
+]
+
+PROCESS_NAMES = [
+    "成形",
+    "加工",
+    "組立",
+    "検査",
+    "包装",
+    "洗浄",
+]
+
+DEFECT_REASON_NAMES = [
+    "ショート",
+    "キズ",
+    "バリ",
+    "ヒケ",
+    "変形",
+    "寸法不良",
+    "色ムラ",
+    "ガタ",
+]
+
+# ============================================================
+# タイムゾーン（環境変数から取得、デフォルト: Asia/Tokyo = UTC+9）
+try:
+    db_tz = zoneinfo.ZoneInfo(DB_TZ)
+except Exception:
+    db_tz = zoneinfo.ZoneInfo("Asia/Tokyo")
+
+# Ollamaクライアント（モジュールレベルのシングルトン）
+ollama_client = ollama.Client(host=OLLAMA_BASE_URL)
+
+# ============================================================
+# DBコネクションプール
+# ============================================================
+_db_pool = None
+
+def get_db_pool():
+    """コネクションプールのシングルトンを取得・生成"""
+    global _db_pool
+    if _db_pool is None:
+        _db_pool = pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=10,
+            host=DB_HOST,
+            port=DB_PORT,
+            dbname=DB_NAME,
+            user=DB_USER,
+            password=DB_PASSWORD,
+        )
+    return _db_pool
+
+def close_db_pool():
+    """コネクションプールをクローズ"""
+    global _db_pool
+    if _db_pool is not None:
+        _db_pool.closeall()
+        _db_pool = None
+
+@contextmanager
+def get_db_connection():
+    """コネクションプールから接続を取得するコンテキストマネージャー。
+    正常終了時はコミット、例外時はロールバック、終了時にプールへ返却。"""
+    db_pool = get_db_pool()
+    conn = db_pool.getconn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        db_pool.putconn(conn)
+
+# ============================================================
+# FastAPI app
+# ============================================================
+app = FastAPI(title="Factory Voice Input API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ProductionVoiceResult(BaseModel):
+    equipmentName: str = Field(description="設備名")
+    processName: str = Field(description="工程名")
+    goodCount: int = Field(description="良品数")
+    defectCount: int = Field(description="不良数")
+    defectReason: Optional[str] = Field(default=None, description="不良原因。無い場合はnull")
+    startTime: str = Field(description="開始時間（HH:MM形式）")
+    endTime: str = Field(description="終了時間（HH:MM形式）")
+
+
+class VoiceRequest(BaseModel):
+    text: str
+
+
+@app.get("/health")
+async def health_check():
+    """ヘルスチェックエンドポイント"""
+    result = {"status": "ok"}
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        result["database"] = "ok"
+    except Exception as e:
+        result["database"] = f"error: {e}"
+
+    try:
+        ollama_client.list()
+        result["ollama"] = "ok"
+    except Exception as e:
+        result["ollama"] = f"error: {e}"
+
+    return result
+
+
+@app.post("/api/voice/analyze")
+async def analyze_voice_input(request: VoiceRequest):
+    if not request.text.strip():
+        raise HTTPException(status_code=400, detail="音声テキストが空です。")
+
+    current_time_str = datetime.now().strftime("%H:%M")
+
+    try:
+        response = ollama_client.chat(
+            model=OLLAMA_MODEL,
+            messages=[{
+                "role": "user",
+                "content": (
+                    "あなたは工場の生産実績を記録するアシスタントです。\n"
+                    "音声テキストと現在時刻から項目を抽出し、"
+                    "指定フォーマットで出力してください。\n\n"
+                    "【最重要・時間ルール】\n"
+                    "- startTime と endTime は「HH:MM」24時間表記\n"
+                    "- 「今終わりました」は現在時刻を適用\n"
+                    "- startTime は endTime より前の時間に\n\n"
+                    "【補足】言い直しがあった場合は最終値を優先\n\n"
+                    "【設備名・工程名・不良原因の出力ルール】\n"
+                    "- 以下のマスタ名から選択して出力すること\n"
+                    "- 出力フォーマットはPydanticスキーマに従うこと\n\n"
+                    "■ 設備名マスタ:\n" +
+                    "\n".join(f"  - {name}" for name in EQUIPMENT_NAMES) +
+                    "\n\n■ 工程名マスタ:\n" +
+                    "\n".join(f"  - {name}" for name in PROCESS_NAMES) +
+                    "\n\n■ 不良原因マスタ:\n" +
+                    "\n".join(f"  - {name}" for name in DEFECT_REASON_NAMES) +
+                    "\n\n"
+                    f"■ 現在時刻: {current_time_str}\n"
+                    f"■ 音声テキスト: {request.text}"
+                ),
+            }],
+            format=ProductionVoiceResult.model_json_schema(),
+        )
+
+        extracted_data = ProductionVoiceResult.model_validate_json(
+            response["message"]["content"]
+        )
+
+    except Exception as e:
+        logger.error("AI Analysis Error: %s", e)
+        raise HTTPException(status_code=500, detail="AIでのデータ抽出に失敗しました。")
+
+    logger.info("AI Parse Result: %s", extracted_data.model_dump_json(indent=2))
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=DictCursor) as cur:
+                cur.execute(
+                    "SELECT equipment_id, equipment_name FROM m_equipments WHERE equipment_name = %s;",
+                    (extracted_data.equipmentName,),
+                )
+                eq_rows = cur.fetchall()
+                if len(eq_rows) == 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"設備 '{extracted_data.equipmentName}' がマスターに登録されていません。"
+                    )
+                if len(eq_rows) > 1:
+                    matched = [r["equipment_name"] for r in eq_rows]
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"設備 '{extracted_data.equipmentName}' が複数該当します: {', '.join(matched)}"
+                    )
+                equipment_id = eq_rows[0]["equipment_id"]
+
+                cur.execute(
+                    "SELECT process_id, process_name FROM m_processes WHERE process_name = %s;",
+                    (extracted_data.processName,),
+                )
+                proc_rows = cur.fetchall()
+                if len(proc_rows) == 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"工程 '{extracted_data.processName}' がマスターに登録されていません。"
+                    )
+                if len(proc_rows) > 1:
+                    matched = [r["process_name"] for r in proc_rows]
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"工程 '{extracted_data.processName}' が複数該当します: {', '.join(matched)}"
+                    )
+                process_id = proc_rows[0]["process_id"]
+
+                defect_reason_id = None
+                if extracted_data.defectReason:
+                    cur.execute(
+                        "SELECT reason_id, reason_name FROM m_defect_reasons WHERE reason_name = %s;",
+                        (extracted_data.defectReason,),
+                    )
+                    def_rows = cur.fetchall()
+                    if len(def_rows) == 0:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"不良原因 '{extracted_data.defectReason}' がマスターに登録されていません。"
+                        )
+                    if len(def_rows) > 1:
+                        matched = [r["reason_name"] for r in def_rows]
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"不良原因 '{extracted_data.defectReason}' が複数該当します: {', '.join(matched)}"
+                        )
+                    defect_reason_id = def_rows[0]["reason_id"]
+
+                today_str = datetime.now(db_tz).strftime("%Y-%m-%d")
+
+                start_time_str = (
+                    extracted_data.startTime
+                    if ":" in extracted_data.startTime
+                    else "00:00"
+                )
+                end_time_str = (
+                    extracted_data.endTime
+                    if ":" in extracted_data.endTime
+                    else current_time_str
+                )
+
+                if start_time_str == end_time_str:
+                    try:
+                        start_time_str = (
+                            datetime.strptime(end_time_str, "%H:%M")
+                            - timedelta(hours=1)
+                        ).strftime("%H:%M")
+                    except Exception:
+                        start_time_str = "09:00"
+
+                # タイムゾーンを動的に取得
+                tz_offset = datetime.now(db_tz).strftime("%z")
+                tz_offset_str = f"+{tz_offset[1:3]}:{tz_offset[3:5]}"
+
+                start_at = f"{today_str} {start_time_str}:00{tz_offset_str}"
+                end_at = f"{today_str} {end_time_str}:00{tz_offset_str}"
+                logger.debug("SQL Insert - start_at: %s, end_at: %s", start_at, end_at)
+
+                cur.execute(
+                    """
+                    INSERT INTO t_production_records
+                    (equipment_id, process_id, good_count, defect_count,
+                     defect_reason_id, start_at, end_at, raw_voice_text)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        equipment_id,
+                        process_id,
+                        extracted_data.goodCount,
+                        extracted_data.defectCount,
+                        defect_reason_id,
+                        start_at,
+                        end_at,
+                        request.text,
+                    ),
+                )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Database Error: %s", e)
+        raise HTTPException(
+            status_code=500, detail="データベースへの保存に失敗しました。"
+        )
+
+    return {"status": "success", "message": "実績を正常に自動登録しました。"}
