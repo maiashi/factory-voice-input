@@ -83,9 +83,24 @@ if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
 
   recognition.onerror = (event) => {
     console.error('Speech recognition error:', event.error)
-    statusMessage.value = `音声認識エラー: ${event.error}`
+    // エラーコードに応じた日本語メッセージ
+    const errorMessages = {
+      'no-speech': '音声が検出されませんでした。もう一度お試しください。',
+      'audio-capture': 'マイクへのアクセスに失敗しました。マイクの権限を確認してください。',
+      'not-allowed': '音声認識の許可が拒否されました。ブラウザの設定で許可してください。',
+      'network': 'ネットワーク接続に問題があります。接続状態を確認してください。',
+      'aborted': '音声認識が取り消されました。'
+    }
+    statusMessage.value = errorMessages[event.error] || `音声認識エラー: ${event.error}`
     isError.value = true
     isRecording.value = false
+  }
+
+  recognition.onend = () => {
+    // 音声認識が自動的に停止した際にisRecordingをfalseに設定
+    if (isRecording.value) {
+      isRecording.value = false
+    }
   }
 }
 

@@ -6,6 +6,7 @@
 """
 
 import json
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock
 from conftest import _make_mock_db, _make_mock_conn_with_defaults
 
@@ -225,6 +226,140 @@ class TestCountValidation:
 
         assert resp.status_code == 400
         assert "数値" in resp.json()["detail"]
+
+
+# ============================================================
+# 時間処理 (タイムゾーン・夜勤シフト・時間逆転)
+# ============================================================
+
+class _FakeDatetime:
+    """main.py の datetime 呼び出しを固定時刻で制御するモック。
+
+    now()      → ホストローカル相当（EDT 19:00）
+    now(db_tz) → DB_TZ(Asia/Tokyo) 変換後 2026-08-08 08:00
+    """
+
+    fixed = datetime(2026, 8, 7, 19, 0, tzinfo=timezone(timedelta(hours=-4)))
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return cls.fixed
+        return cls.fixed.astimezone(tz)
+
+    @classmethod
+    def strptime(cls, s, fmt):
+        return datetime.strptime(s, fmt)
+
+
+class TestTimeHandling:
+    """タイムゾーン・夜勤シフト・時間逆転のテスト"""
+
+    def _response_data(self, **overrides):
+        data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        data.update(overrides)
+        return data
+
+    def _find_insert_params(self, mock_cursor):
+        insert_call = next(
+            c for c in mock_cursor.execute.call_args_list if "INSERT INTO" in c.args[0]
+        )
+        return insert_call.args[1]
+
+    def test_時間_コロン欠落のendTimeデフォルトはDB_TZ基準(self, client, mock_ollama_client, mock_db):
+        """endTimeにコロンがない場合、デフォルトはDB_TZの現在時刻になる（ホストTZではない）"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="07:00", endTime=""))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        assert self._find_insert_params(mock_cursor)[6] == "2026-08-08 08:00:00+09:00"
+
+    def test_時間_夜勤シフトは翌日扱い(self, client, mock_ollama_client, mock_db):
+        """23時→2時の夜勤 → 200 + end_at が翌日になる"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="23:00", endTime="02:00"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        params = self._find_insert_params(mock_cursor)
+        assert params[5] == "2026-08-08 23:00:00+09:00"
+        assert params[6] == "2026-08-09 02:00:00+09:00"
+
+    def test_時間_誤抽出の時間逆転は400(self, client, mock_ollama_client, mock_db):
+        """15時→9時など夜勤らしからぬ時間逆転は誤抽出として400（未来日付を黙って永続化しない）"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="15:00", endTime="09:00"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "開始時間" in resp.json()["detail"]
+
+    def test_時間_夜勤シフト12時間ちょうどは許容(self, client, mock_ollama_client, mock_db):
+        """18時→6時（ちょうど12時間の夜勤）→ 200"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="18:00", endTime="06:00"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        assert self._find_insert_params(mock_cursor)[6] == "2026-08-09 06:00:00+09:00"
+
+    def test_時間_12時間超の時間逆転は400(self, client, mock_ollama_client, mock_db):
+        """17時→6時（13時間の逆転）→ 400"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="17:00", endTime="06:00"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "開始時間" in resp.json()["detail"]
 
 
 # ============================================================

@@ -12,6 +12,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./database/V1__create_tables.sql:/docker-entrypoint-initdb.d/10_init.sql:r
+      - ./database/V2__add_unique_constraints_and_indexes.sql:/docker-entrypoint-initdb.d/11_v2_migration.sql:r
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U factory_user -d factory_production_db"]
       interval: 5s

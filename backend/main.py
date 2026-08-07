@@ -174,7 +174,7 @@ async def analyze_voice_input(request: VoiceRequest):
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="音声テキストが空です。")
 
-    current_time_str = datetime.now().strftime("%H:%M")
+    current_time_str = datetime.now(db_tz).strftime("%H:%M")
 
     try:
         response = ollama_client.chat(
@@ -311,16 +311,28 @@ async def analyze_voice_input(request: VoiceRequest):
                         start_time_str = "09:00"
 
                 # 夜勤シフトの時間逆転によるCHECK制約エラーの回避
-                # startTime が endTime より大きい場合は日付またぎが発生したと判断し、end_at の日付を翌日にする
+                # startTime が endTime より大きい場合は日付またぎを判定する。
+                # 日付またぎで12時間以内の逆転のみ実際の夜勤シフトとみなし、end_at の日付を翌日にする。
+                # 12時間超の逆転はLLMの誤抽出とみなして400エラーにする。
                 end_at_date_str = today_str
                 try:
                     start_dt = datetime.strptime(start_time_str, "%H:%M")
                     end_dt = datetime.strptime(end_time_str, "%H:%M")
                     if start_dt > end_dt:
-                        # 日付またぎ：end_at の日付を翌日にする
+                        night_span_hours = (
+                            (end_dt - start_dt).total_seconds() / 3600
+                        ) + 24
+                        if night_span_hours > 12:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="開始時間が終了時間より後のため保存できません。",
+                            )
+                        # 日付またぎの夜勤シフト：end_at の日付を翌日にする
                         today_dt = datetime.strptime(today_str, "%Y-%m-%d")
                         tomorrow_dt = today_dt + timedelta(days=1)
                         end_at_date_str = tomorrow_dt.strftime("%Y-%m-%d")
+                except HTTPException:
+                    raise
                 except Exception:
                     pass
 
