@@ -24,7 +24,7 @@ DB_NAME = os.getenv("DB_NAME", "factory_production_db")
 DB_USER = os.getenv("DB_USER", "factory_user")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "factory_password")
 
-CORS_ORIGINS = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")]
+CORS_ORIGINS = [o for o in (origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")) if o]
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma2:2b")
 DB_TZ = os.getenv("DB_TZ", "Asia/Tokyo")
@@ -214,6 +214,7 @@ async def analyze_voice_input(request: VoiceRequest):
     except ValidationError as e:
         if any(
             err["type"] in ("greater_than_equal", "less_than_equal")
+            and err.get("loc", (None,))[0] in ("goodCount", "defectCount")
             for err in e.errors()
         ):
             logger.error("AI Output Validation Error: %s", e)
