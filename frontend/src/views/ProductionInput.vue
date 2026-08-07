@@ -11,7 +11,7 @@
         >
           {{ isRecording ? '🛑 録音を停止する' : '🎤 音声入力を始める' }}
         </button>
-        <button @click="clearText" class="btn btn-secondary" :disabled="!voiceText">
+        <button @click="clearText" class="btn btn-secondary" :disabled="!displayText">
           🗑️ クリア
         </button>
       </div>
@@ -20,7 +20,7 @@
       <div class="text-preview">
         <label>音声認識結果（生テキスト）:</label>
         <textarea 
-          v-model="voiceText" 
+          v-model="displayText" 
           placeholder="ボタンを押して「加工完了。整備は成形機3番…」のように話してください。"
           rows="4"
         ></textarea>
@@ -32,7 +32,7 @@
       <button 
         @click="sendToBackend" 
         class="btn btn-success btn-large" 
-        :disabled="!voiceText || isSending"
+        :disabled="!displayText || isSending"
       >
         {{ isSending ? '🤖 AIが解析して保存中...' : '🚀 データを解析してDBに保存' }}
       </button>
@@ -52,13 +52,24 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 
 const voiceText = ref('')
+const interimTranscript = ref('')
 const isRecording = ref(false)
 const isSending = ref(false)
 const statusMessage = ref('')
 const isError = ref(false)
+
+// 確定済みテキストに途中認識結果（interim）を足してリアルタイム表示する。
+// ユーザーがtextareaを編集した場合は確定テキストに反映し、interimを破棄する。
+const displayText = computed({
+  get: () => voiceText.value + interimTranscript.value,
+  set: (value) => {
+    voiceText.value = value
+    interimTranscript.value = ''
+  },
+})
 
 // Web Speech API の初期化
 let recognition = null
@@ -70,15 +81,16 @@ if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
   recognition.continuous = true     // 連続して認識
 
   recognition.onresult = (event) => {
-    let resultText = ''
+    let interim = ''
     for (let i = event.resultIndex; i < event.results.length; ++i) {
+      const transcript = event.results[i][0].transcript
       if (event.results[i].isFinal) {
-        resultText += event.results[i][0].transcript
+        voiceText.value += transcript
+      } else {
+        interim += transcript
       }
     }
-    if (resultText) {
-      voiceText.value += resultText
-    }
+    interimTranscript.value = interim
   }
 
   recognition.onerror = (event) => {
@@ -98,6 +110,7 @@ if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
 
   recognition.onend = () => {
     // 音声認識が自動的に停止した際にisRecordingをfalseに設定
+    interimTranscript.value = ''
     if (isRecording.value) {
       isRecording.value = false
     }
@@ -116,18 +129,25 @@ const toggleRecording = () => {
     isRecording.value = false
   } else {
     statusMessage.value = ''
-    recognition.start()
-    isRecording.value = true
+    try {
+      recognition.start()
+      isRecording.value = true
+    } catch (error) {
+      console.error('Speech recognition start error:', error)
+      statusMessage.value = '音声認識を開始できませんでした。もう一度お試しください。'
+      isError.value = true
+    }
   }
 }
 
 // テキストクリア
 const clearText = () => {
   voiceText.value = ''
+  interimTranscript.value = ''
   statusMessage.value = ''
 }
 
-// バックエンド（Spring Boot）へデータを送信
+// バックエンド（FastAPI）へデータを送信
 const sendToBackend = async () => {
   isSending.value = true
   statusMessage.value = ''
@@ -140,7 +160,7 @@ const sendToBackend = async () => {
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ text: voiceText.value })
+      body: JSON.stringify({ text: displayText.value })
     })
 
     const data = await response.json()
@@ -148,6 +168,7 @@ const sendToBackend = async () => {
     if (response.ok) {
       statusMessage.value = `✅ ${data.message}`
       voiceText.value = '' // 送信成功後にクリア
+      interimTranscript.value = ''
     } else {
       statusMessage.value = `❌ エラー: ${data.detail || '不明なエラー'}`
       isError.value = true
