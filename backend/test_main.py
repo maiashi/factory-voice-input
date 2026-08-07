@@ -377,6 +377,36 @@ class TestBoundaryCases:
 
         assert resp.status_code == 200
 
+    def test_境界_日付またぎ(self, client, mock_ollama_client):
+        """startTime=23:00, endTime=01:00 → end_at の日付が翌日になる"""
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 10,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "23:00",
+            "endTime": "01:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = _make_mock_conn_with_defaults()
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        insert_call = mock_cursor.execute.call_args
+        params = insert_call[0][1]
+        start_at: str = params[5]
+        end_at: str = params[6]
+        # end_at の日付部分が start_at より1日後であることを確認（JST基準）
+        today_jst = datetime.now(ZoneInfo("Asia/Tokyo")).date()
+        tomorrow_str = (today_jst + timedelta(days=1)).strftime("%Y-%m-%d")
+        assert end_at.startswith(tomorrow_str), f"end_at={end_at} は翌日({tomorrow_str})で始まるべき"
+        assert "23:00" in start_at
+
     def test_境界_設備名の完全一致(self, client, mock_ollama_client):
         """equipmentNameがマスターと完全一致 → 正常にマッチする"""
         response_data = {
