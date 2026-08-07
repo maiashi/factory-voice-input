@@ -166,6 +166,68 @@ class TestErrorCases:
 
 
 # ============================================================
+# カウント値バリデーション (LLMが不正な数値を返した場合)
+# ============================================================
+
+class TestCountValidation:
+    """LLMが不正なカウント値（負数・INT超過）を返した場合のバリデーション"""
+
+    def test_境界_良品数が負数(self, client, mock_ollama_client):
+        """LLMが負の良品数を返す → 400エラー（DB CHECK制約に丸投げしない）"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": -5,
+            "defectCount": 2,
+            "defectReason": "ショート",
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+
+        resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "数値" in resp.json()["detail"]
+
+    def test_境界_不良数が負数(self, client, mock_ollama_client):
+        """LLMが負の不良数を返す → 400エラー"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": -3,
+            "defectReason": "キズ",
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+
+        resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "数値" in resp.json()["detail"]
+
+    def test_境界_良品数がINT超過(self, client, mock_ollama_client):
+        """LLMがINT上限を超える良品数を返す → 400エラー（DBのinteger out of rangeに丸投げしない）"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 2147483648,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+
+        resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 400
+        assert "数値" in resp.json()["detail"]
+
+
+# ============================================================
 # 閾値境界 (Boundary & Edge Cases)
 # ============================================================
 

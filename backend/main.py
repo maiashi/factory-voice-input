@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from datetime import datetime, time, timedelta, timezone
 from contextlib import contextmanager
 from typing import Optional
@@ -24,7 +24,7 @@ DB_NAME = os.getenv("DB_NAME", "factory_production_db")
 DB_USER = os.getenv("DB_USER", "factory_user")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "factory_password")
 
-CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+CORS_ORIGINS = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")]
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma2:2b")
 DB_TZ = os.getenv("DB_TZ", "Asia/Tokyo")
@@ -137,8 +137,8 @@ app.add_middleware(
 class ProductionVoiceResult(BaseModel):
     equipmentName: str = Field(description="設備名")
     processName: str = Field(description="工程名")
-    goodCount: int = Field(description="良品数")
-    defectCount: int = Field(description="不良数")
+    goodCount: int = Field(ge=0, le=2147483647, description="良品数")
+    defectCount: int = Field(ge=0, le=2147483647, description="不良数")
     defectReason: Optional[str] = Field(default=None, description="不良原因。無い場合はnull")
     startTime: str = Field(description="開始時間（HH:MM形式）")
     endTime: str = Field(description="終了時間（HH:MM形式）")
@@ -211,6 +211,17 @@ async def analyze_voice_input(request: VoiceRequest):
             response["message"]["content"]
         )
 
+    except ValidationError as e:
+        if any(
+            err["type"] in ("greater_than_equal", "less_than_equal")
+            for err in e.errors()
+        ):
+            logger.error("AI Output Validation Error: %s", e)
+            raise HTTPException(
+                status_code=400, detail="AIが抽出した数値が不正です。"
+            )
+        logger.error("AI Analysis Error: %s", e)
+        raise HTTPException(status_code=500, detail="AIでのデータ抽出に失敗しました。")
     except Exception as e:
         logger.error("AI Analysis Error: %s", e)
         raise HTTPException(status_code=500, detail="AIでのデータ抽出に失敗しました。")
@@ -298,12 +309,26 @@ async def analyze_voice_input(request: VoiceRequest):
                     except Exception:
                         start_time_str = "09:00"
 
+                # 夜勤シフトの時間逆転によるCHECK制約エラーの回避
+                # startTime が endTime より大きい場合は日付またぎが発生したと判断し、end_at の日付を翌日にする
+                end_at_date_str = today_str
+                try:
+                    start_dt = datetime.strptime(start_time_str, "%H:%M")
+                    end_dt = datetime.strptime(end_time_str, "%H:%M")
+                    if start_dt > end_dt:
+                        # 日付またぎ：end_at の日付を翌日にする
+                        today_dt = datetime.strptime(today_str, "%Y-%m-%d")
+                        tomorrow_dt = today_dt + timedelta(days=1)
+                        end_at_date_str = tomorrow_dt.strftime("%Y-%m-%d")
+                except Exception:
+                    pass
+
                 # タイムゾーンを動的に取得
                 tz_offset = datetime.now(db_tz).strftime("%z")
-                tz_offset_str = f"+{tz_offset[1:3]}:{tz_offset[3:5]}"
+                tz_offset_str = f"{tz_offset[0]}{tz_offset[1:3]}:{tz_offset[3:5]}"
 
                 start_at = f"{today_str} {start_time_str}:00{tz_offset_str}"
-                end_at = f"{today_str} {end_time_str}:00{tz_offset_str}"
+                end_at = f"{end_at_date_str} {end_time_str}:00{tz_offset_str}"
                 logger.debug("SQL Insert - start_at: %s, end_at: %s", start_at, end_at)
 
                 cur.execute(
