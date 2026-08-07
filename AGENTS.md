@@ -13,7 +13,7 @@
   - `/health` エンドポイントで DB・Ollama の死活を監視。
 - **Database**: PostgreSQL 17
   - CHECK制約・外部キー制約でデータ整合性を担保。
-  - Flyway風マイグレーション（V1, V2）でスキーマ管理。
+  - docker-entrypoint-initdb.d による初期化SQL（V1, V2）でスキーマ管理。
 - **LLM**: Ollama (Gemma2:2b)
   - プロンプトにマスタ名リストを付与し、正規形出力を強制。
   - Pydantic JSONスキーマを `format` パラメータで渡す。
@@ -42,7 +42,8 @@
 - t_production_recordsの外部キーカラムにインデックス（equipment_id, process_id, defect_reason_id）
 - 時間範囲検索用インデックス（start_at, end_at）
 
-※ docker-compose.ymlではV1のみが自動ロードされる。V2を適用するには手動で実行するか、docker-compose.ymlのvolumesに追加する。
+※ docker-compose.yml は V1・V2 の両方を docker-entrypoint-initdb.d にマウントしており、**新規（空）ボリューム**では自動で V1 → V2 の順に適用される。
+※ ただし docker-entrypoint-initdb.d はデータディレクトリが空のときのみ実行されるため、**既存ボリュームでは V2 は適用されない**。既存環境へ V2 を適用するには手動で実行する（例: `psql -f database/V2__add_unique_constraints_and_indexes.sql`）か、`docker compose down -v` でボリュームを作り直すこと。
 
 ---
 
