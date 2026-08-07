@@ -301,12 +301,23 @@ async def analyze_voice_input(request: VoiceRequest):
                     else current_time_str
                 )
 
+                start_at_date_str = today_str
+                end_at_date_str = today_str
+                correction_crossed_midnight = False
+
                 if start_time_str == end_time_str:
                     try:
                         start_time_str = (
                             datetime.strptime(end_time_str, "%H:%M")
                             - timedelta(hours=1)
                         ).strftime("%H:%M")
+                        if start_time_str > end_time_str:
+                            # 同時刻補正で0時を跨いだ場合: start=前日・end=本日（未来日付にしない）
+                            correction_crossed_midnight = True
+                            start_at_date_str = (
+                                datetime.strptime(today_str, "%Y-%m-%d")
+                                - timedelta(days=1)
+                            ).strftime("%Y-%m-%d")
                     except Exception:
                         start_time_str = "09:00"
 
@@ -314,33 +325,34 @@ async def analyze_voice_input(request: VoiceRequest):
                 # startTime が endTime より大きい場合は日付またぎを判定する。
                 # 日付またぎで12時間以内の逆転のみ実際の夜勤シフトとみなし、end_at の日付を翌日にする。
                 # 12時間超の逆転はLLMの誤抽出とみなして400エラーにする。
-                end_at_date_str = today_str
-                try:
-                    start_dt = datetime.strptime(start_time_str, "%H:%M")
-                    end_dt = datetime.strptime(end_time_str, "%H:%M")
-                    if start_dt > end_dt:
-                        night_span_hours = (
-                            (end_dt - start_dt).total_seconds() / 3600
-                        ) + 24
-                        if night_span_hours > 12:
-                            raise HTTPException(
-                                status_code=400,
-                                detail="開始時間が終了時間より後のため保存できません。",
-                            )
-                        # 日付またぎの夜勤シフト：end_at の日付を翌日にする
-                        today_dt = datetime.strptime(today_str, "%Y-%m-%d")
-                        tomorrow_dt = today_dt + timedelta(days=1)
-                        end_at_date_str = tomorrow_dt.strftime("%Y-%m-%d")
-                except HTTPException:
-                    raise
-                except Exception:
-                    pass
+                # （同時刻補正で前日扱い済みの場合はスキップ）
+                if not correction_crossed_midnight:
+                    try:
+                        start_dt = datetime.strptime(start_time_str, "%H:%M")
+                        end_dt = datetime.strptime(end_time_str, "%H:%M")
+                        if start_dt > end_dt:
+                            night_span_hours = (
+                                (end_dt - start_dt).total_seconds() / 3600
+                            ) + 24
+                            if night_span_hours > 12:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="開始時間が終了時間より後のため保存できません。",
+                                )
+                            # 日付またぎの夜勤シフト：end_at の日付を翌日にする
+                            today_dt = datetime.strptime(today_str, "%Y-%m-%d")
+                            tomorrow_dt = today_dt + timedelta(days=1)
+                            end_at_date_str = tomorrow_dt.strftime("%Y-%m-%d")
+                    except HTTPException:
+                        raise
+                    except Exception:
+                        pass
 
                 # タイムゾーンを動的に取得
                 tz_offset = datetime.now(db_tz).strftime("%z")
                 tz_offset_str = f"{tz_offset[0]}{tz_offset[1:3]}:{tz_offset[3:5]}"
 
-                start_at = f"{today_str} {start_time_str}:00{tz_offset_str}"
+                start_at = f"{start_at_date_str} {start_time_str}:00{tz_offset_str}"
                 end_at = f"{end_at_date_str} {end_time_str}:00{tz_offset_str}"
                 logger.debug("SQL Insert - start_at: %s, end_at: %s", start_at, end_at)
 

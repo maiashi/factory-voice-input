@@ -361,6 +361,44 @@ class TestTimeHandling:
         assert resp.status_code == 400
         assert "開始時間" in resp.json()["detail"]
 
+    def test_時間_同時刻補正の0時跨ぎは前日扱い(self, client, mock_ollama_client, mock_db):
+        """start==end=='00:00' → 自動補正でstart=前日23:00・end=本日00:00（未来日付にならない）"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="00:00", endTime="00:00"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        params = self._find_insert_params(mock_cursor)
+        assert params[5] == "2026-08-07 23:00:00+09:00"
+        assert params[6] == "2026-08-08 00:00:00+09:00"
+
+    def test_時間_同時刻補正は同日を維持(self, client, mock_ollama_client, mock_db):
+        """start==end=='10:00'（0時跨ぎなし）→ start=本日09:00・end=本日10:00"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="10:00", endTime="10:00"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        params = self._find_insert_params(mock_cursor)
+        assert params[5] == "2026-08-08 09:00:00+09:00"
+        assert params[6] == "2026-08-08 10:00:00+09:00"
+
 
 # ============================================================
 # 閾値境界 (Boundary & Edge Cases)
