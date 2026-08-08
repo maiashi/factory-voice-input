@@ -853,3 +853,80 @@ class TestDbConnectionPool:
             with pytest.raises(psycopg2.OperationalError):
                 with main.get_db_connection():
                     pass
+
+
+# ============================================================
+# マスタ検索のロバスト性 (表記揺れ正規化)
+# ============================================================
+
+class TestMasterSearch:
+    """マスタ名の表記揺れ（空白・全角半角）を吸収する正規化のテスト"""
+
+    def test_正規化_前後と内部の空白を除去(self):
+        from main import _normalize_name
+        assert _normalize_name(" 成形機No.01 ") == "成形機No.01"
+        assert _normalize_name("成形機 No.01") == "成形機No.01"
+        assert _normalize_name("成形機　No.01") == "成形機No.01"
+
+    def test_正規化_全角を半角へ(self):
+        from main import _normalize_name
+        assert _normalize_name("ＡＢＣ") == "ABC"
+        assert _normalize_name("３号機") == "3号機"
+
+    def test_正規化_空はそのまま(self):
+        from main import _normalize_name
+        assert _normalize_name("") == ""
+        assert _normalize_name(None) is None
+
+    def test_表記揺れ付き設備名で正規化SQLとパラメータを使う(self, client, mock_ollama_client, mock_db):
+        """LLMが '成形機 No.01'（空白入り）を返しても正規化されてマッチする"""
+        response_data = {
+            "equipmentName": "成形機 No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 0,
+            "defectReason": None,
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        equipment_sql, equipment_params = mock_cursor.execute.call_args_list[0][0]
+        assert "REPLACE" in equipment_sql
+        assert equipment_params[0] == "成形機No.01"
+
+    def test_表記揺れ付き不良原因も正規化される(self, client, mock_ollama_client, mock_db):
+        """defectReason に全角スペース入りの表記 → 正規化されてマッチする"""
+        response_data = {
+            "equipmentName": "成形機No.01",
+            "processName": "加工",
+            "goodCount": 100,
+            "defectCount": 2,
+            "defectReason": "ショート ",
+            "startTime": "09:00",
+            "endTime": "17:00",
+        }
+        mock_ollama_client.chat.return_value = {"message": {"content": json.dumps(response_data)}}
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+            [{"reason_id": "def_default", "reason_name": "ショート"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        defect_sql, defect_params = mock_cursor.execute.call_args_list[2][0]
+        assert "REPLACE" in defect_sql
+        assert defect_params[0] == "ショート"

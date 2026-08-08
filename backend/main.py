@@ -7,6 +7,7 @@ from typing import Optional
 import os
 import re
 import logging
+import unicodedata
 import psycopg2
 from psycopg2.extras import DictCursor
 from psycopg2 import pool
@@ -183,6 +184,17 @@ def _parse_hhmm(value, fallback):
     return candidate
 
 
+def _normalize_name(value):
+    """マスタ名の表記揺れを吸収する正規化。
+
+    NFKC で全角を半角に・全角スペースを半角スペースに変換した後、
+    前後の空白を除去し、内部の空白もすべて取り除く。
+    """
+    if not value:
+        return value
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value).strip())
+
+
 class VoiceRequest(BaseModel):
     text: str
 
@@ -272,8 +284,9 @@ async def analyze_voice_input(request: VoiceRequest):
         with get_db_connection() as conn:
             with conn.cursor(cursor_factory=DictCursor) as cur:
                 cur.execute(
-                    "SELECT equipment_id, equipment_name FROM m_equipments WHERE equipment_name = %s;",
-                    (extracted_data.equipmentName,),
+                    "SELECT equipment_id, equipment_name FROM m_equipments "
+                    "WHERE REPLACE(REPLACE(equipment_name, '　', ''), ' ', '') = %s;",
+                    (_normalize_name(extracted_data.equipmentName),),
                 )
                 eq_rows = cur.fetchall()
                 if len(eq_rows) == 0:
@@ -290,8 +303,9 @@ async def analyze_voice_input(request: VoiceRequest):
                 equipment_id = eq_rows[0]["equipment_id"]
 
                 cur.execute(
-                    "SELECT process_id, process_name FROM m_processes WHERE process_name = %s;",
-                    (extracted_data.processName,),
+                    "SELECT process_id, process_name FROM m_processes "
+                    "WHERE REPLACE(REPLACE(process_name, '　', ''), ' ', '') = %s;",
+                    (_normalize_name(extracted_data.processName),),
                 )
                 proc_rows = cur.fetchall()
                 if len(proc_rows) == 0:
@@ -310,8 +324,9 @@ async def analyze_voice_input(request: VoiceRequest):
                 defect_reason_id = None
                 if extracted_data.defectReason:
                     cur.execute(
-                        "SELECT reason_id, reason_name FROM m_defect_reasons WHERE reason_name = %s;",
-                        (extracted_data.defectReason,),
+                        "SELECT reason_id, reason_name FROM m_defect_reasons "
+                        "WHERE REPLACE(REPLACE(reason_name, '　', ''), ' ', '') = %s;",
+                        (_normalize_name(extracted_data.defectReason),),
                     )
                     def_rows = cur.fetchall()
                     if len(def_rows) == 0:
