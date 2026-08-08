@@ -56,13 +56,14 @@
 ### 2. LLM プロンプト戦略
 
 - Ollamaの `gemma2:2b` モデルに `format` パラメータで Pydantic JSONスキーマを渡す
-- プロンプトにマスタ名リスト（EQUIPMENT_NAMES, PROCESS_NAMES, DEFECT_REASON_NAMES）を付与
+- プロンプトにマスタ名リストを付与（`get_master_names()` でDBから動的取得、TTLキャッシュ `MASTER_CACHE_TTL_SECONDS` 秒）
 - 「現在時刻」と「音声テキスト」を同時に送信
 - 言い直しが含まれる場合は最終値を優先するよう指示
 
 ### 3. マスター検索ロジック
 
-- 完全一致検索（`WHERE name = %s`）+ `fetchall()` で件数判定
+- 表記揺れ正規化（`_normalize_name`：NFKC + 空白除去）した上で、
+  `WHERE REPLACE(REPLACE(name, '　', ''), ' ', '') = %s` で検索 + `fetchall()` で件数判定
 - 0件 → 400エラー / 2件以上 → 400エラー / 1件 → 正常処理
 - 設備・工程・不良原因の全マスター検索に適用
 
