@@ -77,10 +77,22 @@ def _make_mock_conn_with_defaults(mock_cursor=None):
 
 @pytest.fixture
 def client():
-    """FastAPI TestClient"""
+    """FastAPI TestClient。
+    マスタ名取得（main.get_master_names）をモック化し、DBアクセスなしで
+    プロンプト組み立て・リクエスト処理をテストできるようにする。"""
     from fastapi.testclient import TestClient
     from main import app
-    return TestClient(app)
+    masters = (
+        [
+            "成形機No.01", "成形機No.02", "成形機No.03", "成形機No.03-A",
+            "成形機No.04", "組立機A", "組立機B", "検査装置1", "検査装置2",
+            "包装機1", "包装機2",
+        ],
+        ["成形", "加工", "組立", "検査", "包装", "洗浄"],
+        ["ショート", "キズ", "バリ", "ヒケ", "変形", "寸法不良", "色ムラ", "ガタ"],
+    )
+    with patch("main.get_master_names", return_value=masters):
+        yield TestClient(app)
 
 
 # ============================================================

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import Optional
 import os
 import re
+import time
 import logging
 import unicodedata
 import psycopg2
@@ -32,43 +33,46 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma2:2b")
 DB_TZ = os.getenv("DB_TZ", "Asia/Tokyo")
 
 # ============================================================
-# マスタデータ一覧（LLMプロンプト用）
-# 設備・工程・不良原因の正規名称を列挙。LLMはこれらから選択させる。
-# マスタ追加時はここも更新すること。
+# マスタ名キャッシュ（DBから動的取得、TTL付き）
+# マスタのSource of TruthはDB。ハードコードせず、起動後は
+# MASTER_CACHE_TTL_SECONDS ごとにDBから再取得してプロンプトへ反映する。
 # ============================================================
-EQUIPMENT_NAMES = [
-    "成形機No.01",
-    "成形機No.02",
-    "成形機No.03",
-    "成形機No.03-A",
-    "成形機No.04",
-    "組立機A",
-    "組立機B",
-    "検査装置1",
-    "検査装置2",
-    "包装機1",
-    "包装機2",
-]
+MASTER_CACHE_TTL_SECONDS = int(os.getenv("MASTER_CACHE_TTL_SECONDS", "300"))
+_master_cache = {"ts": 0.0, "names": None}
 
-PROCESS_NAMES = [
-    "成形",
-    "加工",
-    "組立",
-    "検査",
-    "包装",
-    "洗浄",
-]
 
-DEFECT_REASON_NAMES = [
-    "ショート",
-    "キズ",
-    "バリ",
-    "ヒケ",
-    "変形",
-    "寸法不良",
-    "色ムラ",
-    "ガタ",
-]
+def _fetch_master_names():
+    """DBから設備・工程・不良原因のマスタ名を取得する。"""
+    with get_db_connection() as conn:
+        cur = conn.cursor(cursor_factory=DictCursor)
+        try:
+            cur.execute(
+                "SELECT equipment_name FROM m_equipments ORDER BY equipment_id;"
+            )
+            equipments = [row["equipment_name"] for row in cur.fetchall()]
+            cur.execute(
+                "SELECT process_name FROM m_processes ORDER BY process_id;"
+            )
+            processes = [row["process_name"] for row in cur.fetchall()]
+            cur.execute(
+                "SELECT reason_name FROM m_defect_reasons ORDER BY reason_id;"
+            )
+            defect_reasons = [row["reason_name"] for row in cur.fetchall()]
+        finally:
+            cur.close()
+    return equipments, processes, defect_reasons
+
+
+def get_master_names():
+    """マスタ名をTTL付きキャッシュで返す。"""
+    now = time.monotonic()
+    if (
+        _master_cache["names"] is None
+        or (now - _master_cache["ts"]) >= MASTER_CACHE_TTL_SECONDS
+    ):
+        _master_cache["names"] = _fetch_master_names()
+        _master_cache["ts"] = now
+    return _master_cache["names"]
 
 # ============================================================
 # タイムゾーン（環境変数から取得、デフォルト: Asia/Tokyo = UTC+9）
@@ -228,6 +232,14 @@ async def analyze_voice_input(request: VoiceRequest):
     current_time_str = datetime.now(db_tz).strftime("%H:%M")
 
     try:
+        equipment_names, process_names, defect_reason_names = get_master_names()
+    except Exception as e:
+        logger.error("Master Fetch Error: %s", e)
+        raise HTTPException(
+            status_code=500, detail="データベースへの保存に失敗しました。"
+        )
+
+    try:
         response = ollama_client.chat(
             model=OLLAMA_MODEL,
             messages=[{
@@ -245,11 +257,11 @@ async def analyze_voice_input(request: VoiceRequest):
                     "- 以下のマスタ名から選択して出力すること\n"
                     "- 出力フォーマットはPydanticスキーマに従うこと\n\n"
                     "■ 設備名マスタ:\n" +
-                    "\n".join(f"  - {name}" for name in EQUIPMENT_NAMES) +
+                    "\n".join(f"  - {name}" for name in equipment_names) +
                     "\n\n■ 工程名マスタ:\n" +
-                    "\n".join(f"  - {name}" for name in PROCESS_NAMES) +
+                    "\n".join(f"  - {name}" for name in process_names) +
                     "\n\n■ 不良原因マスタ:\n" +
-                    "\n".join(f"  - {name}" for name in DEFECT_REASON_NAMES) +
+                    "\n".join(f"  - {name}" for name in defect_reason_names) +
                     "\n\n"
                     f"■ 現在時刻: {current_time_str}\n"
                     f"■ 音声テキスト: {request.text}"
