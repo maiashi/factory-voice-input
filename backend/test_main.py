@@ -930,3 +930,49 @@ class TestMasterSearch:
         defect_sql, defect_params = mock_cursor.execute.call_args_list[2][0]
         assert "REPLACE" in defect_sql
         assert defect_params[0] == "ショート"
+
+
+# ============================================================
+# マスタ名のDB動的取得・キャッシュ (二重定義の解消)
+# ============================================================
+
+class TestMasterNamesCache:
+    """DBからのマスタ名動的取得とTTLキャッシュのテスト"""
+
+    def test_fetchは3テーブルからマスタ名を取得(self):
+        mock_conn = MagicMock()
+        mock_cursor = MagicMock()
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_name": "成形機No.01"}, {"equipment_name": "成形機No.02"}],
+            [{"process_name": "加工"}, {"process_name": "成形"}],
+            [{"reason_name": "ショート"}],
+        ]
+        mock_conn.cursor.return_value = mock_cursor
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+
+        with patch("main.get_db_connection", return_value=mock_conn):
+            eqs, procs, reasons = main._fetch_master_names()
+
+        assert eqs == ["成形機No.01", "成形機No.02"]
+        assert procs == ["加工", "成形"]
+        assert reasons == ["ショート"]
+        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
+        assert "m_equipments" in sqls[0]
+        assert "m_processes" in sqls[1]
+        assert "m_defect_reasons" in sqls[2]
+
+    def test_初回は取得し2回目はキャッシュを返す(self):
+        with patch("main._fetch_master_names", return_value=(["A"], ["B"], ["C"])) as mock_fetch, \
+             patch("main._master_cache", {"ts": 0.0, "names": None}):
+            assert main.get_master_names() == (["A"], ["B"], ["C"])
+            assert main.get_master_names() == (["A"], ["B"], ["C"])
+        mock_fetch.assert_called_once()
+
+    def test_TTL経過後は再取得(self):
+        with patch("main._fetch_master_names", return_value=(["A"], ["B"], ["C"])) as mock_fetch, \
+             patch("main._master_cache", {"ts": 0.0, "names": None}):
+            main.get_master_names()
+            main._master_cache["ts"] = -1000.0
+            main.get_master_names()
+        assert mock_fetch.call_count == 2
