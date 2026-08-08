@@ -109,9 +109,23 @@ def close_db_pool():
 @contextmanager
 def get_db_connection():
     """コネクションプールから接続を取得するコンテキストマネージャー。
+    取得時に生存確認（SELECT 1）を行い、切断済みの場合は再接続を1回試行する。
     正常終了時はコミット、例外時はロールバック、終了時にプールへ返却。"""
     db_pool = get_db_pool()
-    conn = db_pool.getconn()
+    conn = None
+    for attempt in range(2):
+        try:
+            conn = db_pool.getconn()
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.close()
+            break
+        except (psycopg2.InterfaceError, psycopg2.OperationalError):
+            if conn is not None:
+                db_pool.putconn(conn, close=True)
+                conn = None
+            if attempt == 1:
+                raise
     try:
         yield conn
         conn.commit()
