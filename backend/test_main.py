@@ -6,9 +6,12 @@
 """
 
 import json
+import pytest
+import psycopg2
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock
 from conftest import _make_mock_db, _make_mock_conn_with_defaults
+import main
 
 # ============================================================
 # 正常系 (Happy Path)
@@ -801,3 +804,52 @@ class TestBoundaryCases:
             resp = client.post("/api/voice/analyze", json={"text": "テスト"})
 
         assert resp.status_code == 200
+
+
+# ============================================================
+# DBコネクションプール (接続生存確認・再接続)
+# ============================================================
+
+class TestDbConnectionPool:
+    """get_db_connection のコネクション生存確認・再接続テスト"""
+
+    def test_正常時はSELECT1で生存確認して接続を返す(self):
+        mock_pool = MagicMock()
+        mock_conn = MagicMock()
+        mock_cursor = MagicMock()
+        mock_conn.cursor.return_value = mock_cursor
+        mock_pool.getconn.return_value = mock_conn
+
+        with patch("main.get_db_pool", return_value=mock_pool):
+            with main.get_db_connection() as conn:
+                assert conn is mock_conn
+
+        mock_cursor.execute.assert_called_once_with("SELECT 1")
+        mock_pool.putconn.assert_called_once_with(mock_conn)
+
+    def test_切断済みコネクションは破棄して再接続する(self):
+        mock_pool = MagicMock()
+        dead_conn = MagicMock()
+        dead_conn.cursor.return_value.execute.side_effect = psycopg2.InterfaceError("connection already closed")
+        good_conn = MagicMock()
+        good_conn.cursor.return_value = MagicMock()
+        mock_pool.getconn.side_effect = [dead_conn, good_conn]
+
+        with patch("main.get_db_pool", return_value=mock_pool):
+            with main.get_db_connection() as conn:
+                assert conn is good_conn
+
+        # 死んだコネクションはclose付きで破棄、生存確認済みの接続はそのまま返却
+        mock_pool.putconn.assert_any_call(dead_conn, close=True)
+        mock_pool.putconn.assert_any_call(good_conn)
+
+    def test_2回とも失敗ならOperationalErrorを送出(self):
+        mock_pool = MagicMock()
+        bad_conn = MagicMock()
+        bad_conn.cursor.return_value.execute.side_effect = psycopg2.OperationalError("server closed the connection unexpectedly")
+        mock_pool.getconn.side_effect = [bad_conn, bad_conn]
+
+        with patch("main.get_db_pool", return_value=mock_pool):
+            with pytest.raises(psycopg2.OperationalError):
+                with main.get_db_connection():
+                    pass
