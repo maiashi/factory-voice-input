@@ -399,10 +399,77 @@ class TestTimeHandling:
         assert params[5] == "2026-08-08 09:00:00+09:00"
         assert params[6] == "2026-08-08 10:00:00+09:00"
 
+    def test_時間_コロン欠落は自動フォーマット補正(self, client, mock_ollama_client, mock_db):
+        """startTime='0900' / endTime='1730' → 自動で '09:00' / '17:30' に補正される"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="0900", endTime="1730"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        params = self._find_insert_params(mock_cursor)
+        assert params[5] == "2026-08-08 09:00:00+09:00"
+        assert params[6] == "2026-08-08 17:30:00+09:00"
+
+    def test_時間_3桁のコロン欠落も補正(self, client, mock_ollama_client, mock_db):
+        """startTime='900'（3桁）→ '09:00' に補正される"""
+        mock_ollama_client.chat.return_value = {
+            "message": {"content": json.dumps(self._response_data(startTime="900", endTime="1700"))}
+        }
+        mock_conn, mock_cursor = mock_db
+        mock_cursor.fetchall.side_effect = [
+            [{"equipment_id": "eq_default", "equipment_name": "成形機No.01"}],
+            [{"process_id": "proc_default", "process_name": "加工"}],
+        ]
+
+        with patch("main.get_db_connection", return_value=mock_conn), patch("main.datetime", _FakeDatetime):
+            resp = client.post("/api/voice/analyze", json={"text": "テスト"})
+
+        assert resp.status_code == 200
+        assert self._find_insert_params(mock_cursor)[5] == "2026-08-08 09:00:00+09:00"
+
 
 # ============================================================
-# 閾値境界 (Boundary & Edge Cases)
+# 時間文字列パース (コロン欠落・不正値フォールバック)
 # ============================================================
+
+class TestTimeParsing:
+    """_parse_hhmm ヘルパーの単体テスト"""
+
+    def test_コロンありの時刻はそのまま(self):
+        from main import _parse_hhmm
+        assert _parse_hhmm("09:00", "00:00") == "09:00"
+        assert _parse_hhmm("17:30", "00:00") == "17:30"
+
+    def test_4桁のコロン欠落を補正(self):
+        from main import _parse_hhmm
+        assert _parse_hhmm("0900", "00:00") == "09:00"
+        assert _parse_hhmm("1730", "00:00") == "17:30"
+
+    def test_3桁のコロン欠落を補正(self):
+        from main import _parse_hhmm
+        assert _parse_hhmm("900", "00:00") == "09:00"
+        assert _parse_hhmm("930", "00:00") == "09:30"
+
+    def test_空文字はフォールバック(self):
+        from main import _parse_hhmm
+        assert _parse_hhmm("", "00:00") == "00:00"
+        assert _parse_hhmm(None, "08:00") == "08:00"
+
+    def test_不正な値はフォールバック(self):
+        from main import _parse_hhmm
+        assert _parse_hhmm("25:00", "00:00") == "00:00"
+        assert _parse_hhmm("2500", "00:00") == "00:00"
+        assert _parse_hhmm("abc", "00:00") == "00:00"
+        assert _parse_hhmm("9:99", "00:00") == "00:00"
+
 
 class TestBoundaryCases:
     """境界値・エッジケースのテスト"""

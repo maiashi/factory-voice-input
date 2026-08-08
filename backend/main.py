@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta, timezone
 from contextlib import contextmanager
 from typing import Optional
 import os
+import re
 import logging
 import psycopg2
 from psycopg2.extras import DictCursor
@@ -142,6 +143,30 @@ class ProductionVoiceResult(BaseModel):
     defectReason: Optional[str] = Field(default=None, description="不良原因。無い場合はnull")
     startTime: str = Field(description="開始時間（HH:MM形式）")
     endTime: str = Field(description="終了時間（HH:MM形式）")
+
+
+def _parse_hhmm(value, fallback):
+    """LLM出力の時間文字列を「HH:MM」に正規化する。
+
+    - "09:00" → "09:00"（そのまま）
+    - "0900" / "1730" → "09:00" / "17:30"（4桁のコロン欠落を補正）
+    - "900" → "09:00"（3桁のコロン欠落を補正）
+    - "" / None / 不正な値（"25:00", "2500", "abc"） → fallback
+    """
+    if not value:
+        return fallback
+    candidate = value
+    if ":" not in value:
+        if re.fullmatch(r"\d{3,4}", value):
+            padded = value.zfill(4)
+            candidate = f"{padded[:2]}:{padded[2:]}"
+        else:
+            return fallback
+    try:
+        datetime.strptime(candidate, "%H:%M")
+    except ValueError:
+        return fallback
+    return candidate
 
 
 class VoiceRequest(BaseModel):
@@ -290,16 +315,8 @@ async def analyze_voice_input(request: VoiceRequest):
 
                 today_str = datetime.now(db_tz).strftime("%Y-%m-%d")
 
-                start_time_str = (
-                    extracted_data.startTime
-                    if ":" in extracted_data.startTime
-                    else "00:00"
-                )
-                end_time_str = (
-                    extracted_data.endTime
-                    if ":" in extracted_data.endTime
-                    else current_time_str
-                )
+                start_time_str = _parse_hhmm(extracted_data.startTime, "00:00")
+                end_time_str = _parse_hhmm(extracted_data.endTime, current_time_str)
 
                 start_at_date_str = today_str
                 end_at_date_str = today_str
